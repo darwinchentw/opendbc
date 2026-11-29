@@ -14,7 +14,7 @@ from opendbc.car.interfaces import CarStateBase
 from opendbc.car.subaru.values import SubaruFlags
 
 from opendbc.sunnypilot.car.subaru import subarucan_ext
-from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP
+from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP, is_gen2_angle
 from opendbc.can.parser import CANParser
 
 _SNG_ACC_MIN_DIST = 3
@@ -32,9 +32,18 @@ class SnGCarController:
     self.epb_resume_frames_remaining = -1
     self.prev_close_distance = 0.0
 
+    # Gen2 angle LKAS: panda allows one throttle tap per stop, so only start one resume sequence per stop
+    self.gen2_angle = is_gen2_angle(CP.flags)
+    self.resume_sent_this_stop = False
+
   def update_epb_resume_sequence(self, should_resume: bool) -> bool:
     if self.manual_parking_brake:
       return False
+
+    if should_resume and self.gen2_angle:
+      # restart the sequence only once per stop, and never extend a running one
+      should_resume = not self.resume_sent_this_stop and self.epb_resume_frames_remaining <= 0
+      self.resume_sent_this_stop = self.resume_sent_this_stop or should_resume
 
     if should_resume:
       self.epb_resume_frames_remaining = 15
@@ -58,11 +67,18 @@ class SnGCarController:
         bool: True if resume command should be sent, False otherwise
     """
 
+    in_standstill = CS.out.standstill
+    if self.gen2_angle:
+      if not in_standstill:
+        self.resume_sent_this_stop = False
+      # panda blocks the tap once moving or ACC is off: end a running sequence instead of sending blocked frames
+      if not in_standstill or not CC.enabled:
+        self.epb_resume_frames_remaining = -1
+
     if not CC.enabled or not CC.hudControl.leadVisible:
       return False
 
     close_distance = CS.es_distance_msg["Close_Distance"]
-    in_standstill = CS.out.standstill
 
     if not in_standstill:
       self.last_standstill_frame = frame
@@ -101,7 +117,8 @@ class SnGCarController:
 
     can_sends.append(subarucan_ext.create_throttle(packer, self.CP, CS.throttle_msg, send_resume and not self.manual_parking_brake))
 
-    if frame % 2 == 0:
+    # Gen2 angle cars have an electric parking brake, and panda doesn't allow Brake_Pedal for them
+    if frame % 2 == 0 and not self.gen2_angle:
       can_sends.append(subarucan_ext.create_brake_pedal(packer, self.CP, CS.brake_pedal_msg, send_resume and self.manual_parking_brake))
 
     return can_sends

@@ -71,6 +71,26 @@
 static bool subaru_gen2 = false;
 static bool subaru_lkas_angle = false;
 
+// Stop and Go for Gen2 angle LKAS cars: openpilot replaces the Throttle message EyeSight sees and may only
+// change Throttle_Pedal to tap the throttle once per stop, while ACC holds the car at a standstill.
+#define SUBARU_SNG_THROTTLE_HISTORY 8U    // 80 ms of Throttle samples, covers openpilot's copy lagging the car
+#define SUBARU_SNG_RESUME_PEDAL 5U
+#define SUBARU_SNG_MAX_RESUME_FRAMES 20U  // openpilot sends 15
+static bool subaru_sng_gen2_angle = false;
+static uint8_t subaru_throttle_pedal_history[SUBARU_SNG_THROTTLE_HISTORY];
+static uint8_t subaru_throttle_pedal_idx = 0U;
+static uint8_t subaru_sng_resume_frames = 0U;
+
+static bool subaru_sng_throttle_passthrough(uint8_t pedal) {
+  uint8_t pedal_min = 255U;
+  uint8_t pedal_max = 0U;
+  for (uint8_t i = 0U; i < SUBARU_SNG_THROTTLE_HISTORY; i++) {
+    pedal_min = SAFETY_MIN(pedal_min, subaru_throttle_pedal_history[i]);
+    pedal_max = SAFETY_MAX(pedal_max, subaru_throttle_pedal_history[i]);
+  }
+  return (pedal >= pedal_min) && (pedal <= pedal_max);
+}
+
 static uint32_t subaru_get_checksum(const CANPacket_t *msg) {
   return (uint8_t)msg->data[0];
 }
@@ -138,6 +158,9 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
     uint32_t fl = (GET_BYTES_LE(msg, 6, 2) >> 3) & 0x1FFFU;
 
     vehicle_moving = (fr | rr | rl | fl) != 0U;
+    if (vehicle_moving) {
+      subaru_sng_resume_frames = 0U;
+    }
 
     UPDATE_VEHICLE_SPEED((fr + rr + rl + fl) / 4.0 * 0.057 * KPH_TO_MS);
   }
@@ -148,6 +171,8 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
 
   if (msg_matches(msg, MSG_SUBARU_Throttle, SUBARU_MAIN_BUS)) {
     gas_pressed = msg->data[4] != 0U;
+    subaru_throttle_pedal_history[subaru_throttle_pedal_idx] = msg->data[4];
+    subaru_throttle_pedal_idx = (uint8_t)((subaru_throttle_pedal_idx + 1U) % SUBARU_SNG_THROTTLE_HISTORY);
   }
 }
 
@@ -213,6 +238,20 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
     violation |= (!cruise_cancel);
   }
 
+  // Gen2 angle Stop and Go: copy the car's Throttle_Pedal, or tap the throttle once while ACC holds at a stop
+  if (subaru_sng_gen2_angle && (msg->addr == MSG_SUBARU_Throttle)) {
+    uint8_t pedal = msg->data[4];
+    if (!subaru_sng_throttle_passthrough(pedal)) {
+      bool resume_allowed = (pedal == SUBARU_SNG_RESUME_PEDAL) && controls_allowed && !vehicle_moving &&
+                            !brake_pressed && !gas_pressed && (subaru_sng_resume_frames < SUBARU_SNG_MAX_RESUME_FRAMES);
+      if (resume_allowed) {
+        subaru_sng_resume_frames++;
+      } else {
+        violation = true;
+      }
+    }
+  }
+
   if (violation) {
     tx = false;
   }
@@ -247,6 +286,13 @@ static safety_config subaru_init(uint16_t param) {
     SUBARU_COMMON_TX_MSGS(SUBARU_ALT_BUS)
   };
 
+  // Throttle only: Gen2 angle cars have an electric parking brake, so no Brake_Pedal
+  static const CanMsg SUBARU_LKAS_ANGLE_GEN2_SNG_TX_MSGS[] = {
+    SUBARU_BASE_TX_MSGS(SUBARU_ALT_BUS, MSG_SUBARU_ES_LKAS_ANGLE)
+    SUBARU_COMMON_TX_MSGS(SUBARU_ALT_BUS)
+    {MSG_SUBARU_Throttle, SUBARU_CAM_BUS, 8, .check_relay = true},
+  };
+
   const uint16_t SUBARU_PARAM_GEN2 = 1;
 
   subaru_gen2 = GET_FLAG(param, SUBARU_PARAM_GEN2);
@@ -256,6 +302,13 @@ static safety_config subaru_init(uint16_t param) {
 #endif
 
   subaru_common_init();
+
+  subaru_sng_gen2_angle = false;
+  subaru_throttle_pedal_idx = 0U;
+  subaru_sng_resume_frames = 0U;
+  for (uint8_t i = 0U; i < SUBARU_SNG_THROTTLE_HISTORY; i++) {
+    subaru_throttle_pedal_history[i] = 0U;
+  }
 
   // TODO: re-enable once more work is done on the limits
   // revert this in the PR that re-enables Subaru longitudinal: https://github.com/commaai/opendbc/pull/3689
@@ -268,8 +321,13 @@ static safety_config subaru_init(uint16_t param) {
     static RxCheck subaru_lkas_angle_gen2_rx_checks[] = {
       SUBARU_LKAS_ANGLE_RX_CHECKS(SUBARU_ALT_BUS)
     };
-    ret = subaru_gen2 ? BUILD_SAFETY_CFG(subaru_lkas_angle_gen2_rx_checks, SUBARU_LKAS_ANGLE_GEN2_TX_MSGS) :
-                        BUILD_SAFETY_CFG(subaru_lkas_angle_rx_checks, SUBARU_LKAS_ANGLE_TX_MSGS);
+    if (subaru_gen2) {
+      subaru_sng_gen2_angle = subaru_stop_and_go;
+      ret = subaru_sng_gen2_angle ? BUILD_SAFETY_CFG(subaru_lkas_angle_gen2_rx_checks, SUBARU_LKAS_ANGLE_GEN2_SNG_TX_MSGS) :
+                                    BUILD_SAFETY_CFG(subaru_lkas_angle_gen2_rx_checks, SUBARU_LKAS_ANGLE_GEN2_TX_MSGS);
+    } else {
+      ret = BUILD_SAFETY_CFG(subaru_lkas_angle_rx_checks, SUBARU_LKAS_ANGLE_TX_MSGS);
+    }
   } else if (subaru_gen2) {
     static RxCheck subaru_gen2_rx_checks[] = {
       SUBARU_COMMON_RX_CHECKS(SUBARU_ALT_BUS, MSG_SUBARU_CruiseControl)

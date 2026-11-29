@@ -9,6 +9,7 @@ from opendbc.car.subaru.values import CAR, CarControllerParams, SubaruSafetyFlag
 from opendbc.car.subaru.interface import CarInterface
 from opendbc.car.structs import CarParams, CarControl, CarState
 from opendbc.car.vehicle_model import VehicleModel
+from opendbc.sunnypilot.car.subaru.values_ext import SubaruSafetyFlagsSP
 from opendbc.safety.tests.libsafety import libsafety_py
 import opendbc.safety.tests.common as common
 from functools import partial
@@ -291,6 +292,83 @@ class TestSubaruGen2AngleStockLongitudinalSafety(TestSubaruStockLongitudinalSafe
   RELAY_MALFUNCTION_ADDRS = {SUBARU_MAIN_BUS: (SubaruMsg.ES_LKAS_ANGLE, SubaruMsg.ES_DashStatus, SubaruMsg.ES_LKAS_State,
                                                SubaruMsg.ES_Infotainment)}
   FWD_BLACKLISTED_ADDRS = fwd_blacklisted_addr(SubaruMsg.ES_LKAS_ANGLE)
+
+
+class TestSubaruGen2AngleStopAndGoSafety(TestSubaruGen2AngleStockLongitudinalSafety):
+  SAFETY_PARAM = SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.LKAS_ANGLE
+  TX_MSGS = lkas_tx_msgs(SUBARU_ALT_BUS, SubaruMsg.ES_LKAS_ANGLE) + [[SubaruMsg.Throttle, SUBARU_CAM_BUS]]
+  RELAY_MALFUNCTION_ADDRS = {SUBARU_MAIN_BUS: (SubaruMsg.ES_LKAS_ANGLE, SubaruMsg.ES_DashStatus, SubaruMsg.ES_LKAS_State,
+                                               SubaruMsg.ES_Infotainment),
+                             SUBARU_CAM_BUS: (SubaruMsg.Throttle,)}
+  FWD_BLACKLISTED_ADDRS = {**fwd_blacklisted_addr(SubaruMsg.ES_LKAS_ANGLE), SUBARU_MAIN_BUS: [SubaruMsg.Throttle]}
+
+  RESUME_PEDAL = 5
+  MAX_RESUME_FRAMES = 20
+
+  def setUp(self):
+    libsafety_py.libsafety.set_current_safety_param_sp(SubaruSafetyFlagsSP.STOP_AND_GO)
+    super().setUp()
+
+  def tearDown(self):
+    self.safety.set_current_safety_param_sp(0)
+
+  def _throttle_tx_msg(self, pedal):
+    return self.packer.make_can_msg_safety("Throttle", SUBARU_CAM_BUS, {"Throttle_Pedal": pedal})
+
+  def _stopped_engaged(self):
+    self._rx(self._speed_msg(0))
+    self._rx(self._user_brake_msg(False))
+    for _ in range(8):
+      self._rx(self._user_gas_msg(0))
+    self._rx(self._pcm_status_msg(True))
+    self.assertTrue(self.safety.get_controls_allowed())
+
+  def test_throttle_passthrough(self):
+    for controls_allowed in (False, True):
+      self.safety.set_controls_allowed(controls_allowed)
+      for pedal in (0, 30, 200):
+        for _ in range(8):
+          self._rx(self._user_gas_msg(pedal))
+        self.assertTrue(self._tx(self._throttle_tx_msg(pedal)))
+        self.assertFalse(self._tx(self._throttle_tx_msg(pedal + 1)))
+
+  def test_throttle_passthrough_lagging(self):
+    for pedal in range(0, 80, 10):
+      self._rx(self._user_gas_msg(pedal))
+    self.assertTrue(self._tx(self._throttle_tx_msg(10)))
+    self.assertFalse(self._tx(self._throttle_tx_msg(90)))
+
+  def test_resume_tap_once_per_stop(self):
+    self._stopped_engaged()
+    sent = sum(self._tx(self._throttle_tx_msg(self.RESUME_PEDAL)) for _ in range(2 * self.MAX_RESUME_FRAMES))
+    self.assertEqual(sent, self.MAX_RESUME_FRAMES)
+    self.assertTrue(self._tx(self._throttle_tx_msg(0)))
+    self._rx(self._speed_msg(1))
+    self._rx(self._speed_msg(0))
+    self.assertTrue(self._tx(self._throttle_tx_msg(self.RESUME_PEDAL)))
+
+  def test_resume_tap_value(self):
+    self._stopped_engaged()
+    for pedal in (1, 4, 6, 50, 255):
+      self.assertFalse(self._tx(self._throttle_tx_msg(pedal)))
+    self.assertTrue(self._tx(self._throttle_tx_msg(self.RESUME_PEDAL)))
+
+  def test_no_resume_tap_acc_standby(self):
+    # no re-engaging ACC: a tap is only allowed while ACC is engaged and holding
+    self._stopped_engaged()
+    self._rx(self._pcm_status_msg(False))
+    self.assertFalse(self._tx(self._throttle_tx_msg(self.RESUME_PEDAL)))
+
+  def test_no_resume_tap_moving(self):
+    self._stopped_engaged()
+    self._rx(self._speed_msg(1))
+    self.assertFalse(self._tx(self._throttle_tx_msg(self.RESUME_PEDAL)))
+
+  def test_no_resume_tap_braking(self):
+    self._stopped_engaged()
+    self._rx(self._user_brake_msg(True))
+    self.safety.set_controls_allowed(True)
+    self.assertFalse(self._tx(self._throttle_tx_msg(self.RESUME_PEDAL)))
 
 
 class TestSubaruReleaseSafety(unittest.TestCase):
