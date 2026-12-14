@@ -40,6 +40,8 @@
 #define SUBARU_ALT_BUS  1U
 #define SUBARU_CAM_BUS  2U
 
+#include "opendbc/safety/modes/subaru_stop_start.h"
+
 #define SUBARU_BASE_TX_MSGS(alt_bus, lkas_msg) \
   {lkas_msg,                     SUBARU_MAIN_BUS, 8, .check_relay = true},  \
   {MSG_SUBARU_ES_DashStatus,     SUBARU_MAIN_BUS, 8, .check_relay = true},  \
@@ -149,6 +151,14 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
   if (msg_matches(msg, MSG_SUBARU_Throttle, SUBARU_MAIN_BUS)) {
     gas_pressed = msg->data[4] != 0U;
   }
+
+  subaru_stop_start_rx(msg);
+}
+
+// Stop/Start OFF sources (Dashlights, Transmission, Engine_Stop_Start, ES_Distance on bus 1) are not rx checked,
+// so they arrive here. subaru_stop_start_rx checks their length, checksum and counters itself.
+static void subaru_optional_rx_hook(const CANPacket_t *msg) {
+  subaru_stop_start_rx(msg);
 }
 
 static bool subaru_tx_hook(const CANPacket_t *msg) {
@@ -213,6 +223,11 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
     violation |= (!cruise_cancel);
   }
 
+  // Auto Stop/Start OFF button press at startup
+  if (msg->addr == MSG_SUBARU_Dashlights) {
+    violation |= !subaru_stop_start_tx(msg);
+  }
+
   if (violation) {
     tx = false;
   }
@@ -247,6 +262,12 @@ static safety_config subaru_init(uint16_t param) {
     SUBARU_COMMON_TX_MSGS(SUBARU_ALT_BUS)
   };
 
+  static const CanMsg SUBARU_LKAS_ANGLE_GEN2_STOP_START_TX_MSGS[] = {
+    SUBARU_BASE_TX_MSGS(SUBARU_ALT_BUS, MSG_SUBARU_ES_LKAS_ANGLE)
+    SUBARU_COMMON_TX_MSGS(SUBARU_ALT_BUS)
+    {MSG_SUBARU_Dashlights, SUBARU_ALT_BUS, 8, .check_relay = false},
+  };
+
   const uint16_t SUBARU_PARAM_GEN2 = 1;
 
   subaru_gen2 = GET_FLAG(param, SUBARU_PARAM_GEN2);
@@ -256,6 +277,10 @@ static safety_config subaru_init(uint16_t param) {
 #endif
 
   subaru_common_init();
+
+  const uint16_t SUBARU_PARAM_SP_STOP_START_OFF = 2;
+  const bool stop_start = subaru_lkas_angle && subaru_gen2 && GET_FLAG(current_safety_param_sp, SUBARU_PARAM_SP_STOP_START_OFF);
+  subaru_stop_start_init(stop_start);
 
   // TODO: re-enable once more work is done on the limits
   // revert this in the PR that re-enables Subaru longitudinal: https://github.com/commaai/opendbc/pull/3689
@@ -268,8 +293,12 @@ static safety_config subaru_init(uint16_t param) {
     static RxCheck subaru_lkas_angle_gen2_rx_checks[] = {
       SUBARU_LKAS_ANGLE_RX_CHECKS(SUBARU_ALT_BUS)
     };
-    ret = subaru_gen2 ? BUILD_SAFETY_CFG(subaru_lkas_angle_gen2_rx_checks, SUBARU_LKAS_ANGLE_GEN2_TX_MSGS) :
-                        BUILD_SAFETY_CFG(subaru_lkas_angle_rx_checks, SUBARU_LKAS_ANGLE_TX_MSGS);
+    if (subaru_gen2) {
+      ret = stop_start ? BUILD_SAFETY_CFG(subaru_lkas_angle_gen2_rx_checks, SUBARU_LKAS_ANGLE_GEN2_STOP_START_TX_MSGS) :
+                         BUILD_SAFETY_CFG(subaru_lkas_angle_gen2_rx_checks, SUBARU_LKAS_ANGLE_GEN2_TX_MSGS);
+    } else {
+      ret = BUILD_SAFETY_CFG(subaru_lkas_angle_rx_checks, SUBARU_LKAS_ANGLE_TX_MSGS);
+    }
   } else if (subaru_gen2) {
     static RxCheck subaru_gen2_rx_checks[] = {
       SUBARU_COMMON_RX_CHECKS(SUBARU_ALT_BUS, MSG_SUBARU_CruiseControl)
@@ -292,4 +321,5 @@ const safety_hooks subaru_hooks = {
   .get_counter = subaru_get_counter,
   .get_checksum = subaru_get_checksum,
   .compute_checksum = subaru_compute_checksum,
+  .optional_rx = subaru_optional_rx_hook,
 };

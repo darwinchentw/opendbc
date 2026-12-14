@@ -117,6 +117,7 @@ def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
   _initialize_tesla_mads_screen_button(CP, CP_SP, params_dict)
   _initialize_radar_tracks(CP, CP_SP, can_recv, can_send)
   _initialize_stop_and_go(CP, CP_SP, params_dict)
+  _initialize_subaru_stop_start_off(CP, CP_SP, params_dict)
   _initialize_toyota(CP, CP_SP, params_dict)
 
 
@@ -179,6 +180,15 @@ def _initialize_stop_and_go(CP: structs.CarParams, CP_SP: structs.CarParamsSP, p
       CP_SP.flags |= SubaruFlagsSP.STOP_AND_GO_MANUAL_PARKING_BRAKE.value
     if stop_and_go or stop_and_go_manual_parking_brake:
       CP_SP.safetyParam |= SubaruSafetyFlagsSP.STOP_AND_GO
+
+
+def _initialize_subaru_stop_start_off(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
+  # Turn the engine Auto Stop/Start off once after the car starts, like pressing the button on the dash.
+  # Only for the angle LKAS Gen2 platform validated on this car, with stock ACC.
+  from opendbc.sunnypilot.car.subaru.stop_start import stop_start_supported
+  if int(params_dict.get("SubaruStopStartOff", 0)) == 1 and stop_start_supported(CP):
+    CP_SP.flags |= SubaruFlagsSP.STOP_START_OFF.value
+    CP_SP.safetyParam |= SubaruSafetyFlagsSP.STOP_START_OFF
 
 
 def _initialize_toyota(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:

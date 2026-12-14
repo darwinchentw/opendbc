@@ -10,6 +10,7 @@ from opendbc.car.subaru.values import CAR, DBC, GLOBAL_ES_ADDR, CanBus, CarContr
 from opendbc.car.vehicle_model import VehicleModel
 
 from opendbc.sunnypilot.car.subaru.stop_and_go import SnGCarController
+from opendbc.sunnypilot.car.subaru.stop_start import StopStartController
 
 # FIXME: These limits aren't exact. The real limit is more than likely over a larger time period and
 # involves the total steering angle change rather than rate, but these limits work well for now
@@ -35,6 +36,7 @@ class CarController(CarControllerBase, SnGCarController):
   def __init__(self, dbc_names, CP, CP_SP):
     CarControllerBase.__init__(self, dbc_names, CP, CP_SP)
     SnGCarController.__init__(self, CP, CP_SP)
+    self.stop_start = StopStartController(CP, CP_SP)
     self.apply_torque_last = 0
     self.apply_angle_last = 0
     self.lat_active_last = False
@@ -194,6 +196,7 @@ class CarController(CarControllerBase, SnGCarController):
           can_sends.append(subarucan.create_es_static_2(self.packer))
 
     can_sends.extend(SnGCarController.create_stop_and_go(self, self.packer, CC, CS, self.frame))
+    can_sends.extend(self.stop_start.update(CC, CS))
 
     new_actuators = actuators.as_builder()
     new_actuators.steeringAngleDeg = self.apply_angle_last

@@ -15,6 +15,14 @@ class CarInterface(CarInterfaceBase):
   CarState = CarState
   CarController = CarController
 
+  def update(self, can_packets):
+    # Auto Stop/Start OFF copies the car's raw Dashlights frame, so it needs the frames before parsing
+    stop_start = getattr(self.CC, "stop_start", None)
+    if stop_start is not None and not stop_start.done:
+      can_packets = list(can_packets)
+      stop_start.observe(can_packets)
+    return super().update(can_packets)
+
   @staticmethod
   def _get_params(ret: structs.CarParams, candidate: CAR, fingerprint, car_fw, alpha_long, is_release, docs) -> structs.CarParams:
     ret.brand = "subaru"

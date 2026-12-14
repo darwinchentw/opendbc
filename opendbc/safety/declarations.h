@@ -232,6 +232,8 @@ typedef struct {
   compute_checksum_t compute_checksum;
   get_counter_t get_counter;
   get_quality_flag_valid_t get_quality_flag_valid;
+  // optional: sees rx messages that are not in rx_checks (no counter/checksum/frequency checks are done for them)
+  rx_hook optional_rx;
 } safety_hooks;
 
 bool safety_rx_hook(const CANPacket_t *msg);
