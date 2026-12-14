@@ -33,7 +33,7 @@ class Harness:
     self.state = 1
     self.dash = bytearray(DASH)
     self.cruise_fault = False
-    self.out = structs.CarState(standstill=True, canValid=True, gearShifter=GearShifter.park)
+    self.out = structs.CarState(standstill=True, brakePressed=True, canValid=True, gearShifter=GearShifter.drive)
     self.CC = structs.CarControl()
     self.sent = []
 
@@ -53,9 +53,17 @@ class Harness:
     return out
 
   def run(self, n):
+    start = len(self.sent)
     for _ in range(n):
       self.step()
-    return self.sent
+    return self.sent[start:]
+
+  def drive(self, n=50):
+    self.out.standstill = False
+    self.out.brakePressed = False
+    self.run(n)
+    self.out.standstill = True
+    self.out.brakePressed = True
 
 
 def test_supported():
@@ -70,18 +78,24 @@ def test_disabled_without_toggle():
   assert h.ctrl.sources is None
 
 
-def test_sends_short_press_once():
+def test_press_at_stop_in_drive():
   h = Harness()
-  sent = h.run(1200)
+  sent = h.run(200)
   assert 5 <= len(sent) <= 6
-  first = sent[0]
-  assert first.address == MSG_DASHLIGHTS and first.src == 1
-  # copy of the car frame: only counter, button bit and checksum differ
-  dat = first.dat
+  dat = sent[0].dat
+  assert sent[0].address == MSG_DASHLIGHTS and sent[0].src == 1
   assert dat[6] & 0x40
   assert dat[2:6] == DASH[2:6] and dat[7] == DASH[7]
   assert dat[0] == subaru_checksum(MSG_DASHLIGHTS, dat)
-  assert h.ctrl.done
+  # all frames of one press within 0.3 s
+  assert h.ctrl.presses == 1
+
+
+def test_any_gear():
+  for gear in (GearShifter.park, GearShifter.neutral, GearShifter.drive, GearShifter.reverse):
+    h = Harness()
+    h.out.gearShifter = gear
+    assert len(h.run(200)) > 0, gear
 
 
 def test_waits_one_second():
@@ -90,13 +104,68 @@ def test_waits_one_second():
   assert len(h.run(2)) == 1
 
 
+def test_needs_full_stop_and_brake():
+  h = Harness()
+  h.out.brakePressed = False
+  assert h.run(300) == []
+  h = Harness()
+  h.out.standstill = False  # braking while rolling
+  assert h.run(300) == []
+  h = Harness()
+  h.out.gasPressed = True
+  assert h.run(300) == []
+
+
+def test_first_stop_later_in_drive():
+  h = Harness()
+  h.out.standstill = False
+  h.out.brakePressed = False
+  assert h.run(6000) == []  # driving for a minute
+  h.out.brakePressed = True
+  assert h.run(100) == []   # braking, still rolling
+  h.out.standstill = True
+  assert len(h.run(50)) > 0  # full stop with brake
+
+
+def test_engaged_does_not_matter():
+  h = Harness()
+  h.CC.enabled = True
+  h.CC.latActive = True
+  h.CC.longActive = True
+  assert len(h.run(200)) > 0
+
+
 def test_stops_when_car_reports_off():
   h = Harness()
-  h.run(101)
+  h.run(150)
   h.state = 3
-  n = len(h.sent)
-  h.run(100)
-  assert len(h.sent) == n and h.ctrl.done
+  h.run(5)
+  assert h.ctrl.done
+  h.state = 1
+  h.drive()
+  assert h.run(500) == []
+
+
+def test_retries_only_at_a_new_stop_max_three():
+  h = Harness()
+  assert len(h.run(150)) > 0           # press 1
+  assert h.run(1000) == []             # same stop, no retry
+  h.drive()
+  assert len(h.run(100)) > 0           # press 2 (moved, > 3 s)
+  h.drive(10)
+  assert h.run(100) == []              # moved, but < 3 s since press 2
+  assert len(h.run(200)) > 0           # press 3 once 3 s passed
+  h.drive()
+  assert h.run(500) == []              # never a 4th
+  assert h.ctrl.done
+
+
+def test_released_brake_ends_press_early():
+  h = Harness()
+  first = h.run(101)
+  assert len(first) == 1
+  h.out.brakePressed = False
+  assert h.run(40) == []
 
 
 def test_already_off_never_sends():
@@ -105,37 +174,10 @@ def test_already_off_never_sends():
   assert h.run(300) == []
 
 
-def test_not_in_drive_or_moving_or_engaged():
-  for setup in ("drive", "moving", "engaged", "gas", "fault"):
-    h = Harness()
-    if setup == "drive":
-      h.out.gearShifter = GearShifter.drive
-    elif setup == "moving":
-      h.out.standstill = False
-    elif setup == "engaged":
-      h.CC.latActive = True
-    elif setup == "gas":
-      h.out.gasPressed = True
-    elif setup == "fault":
-      h.cruise_fault = True
-    assert h.run(1200) == [], setup
-
-
-def test_neutral_ok():
+def test_cruise_fault_or_driver_press_never_sends():
   h = Harness()
-  h.out.gearShifter = GearShifter.neutral
-  assert len(h.run(200)) > 0
-
-
-def test_driver_pressed_button():
+  h.cruise_fault = True
+  assert h.run(300) == []
   h = Harness()
   h.dash[6] |= 0x40
-  assert h.run(300) == []
-
-
-def test_gives_up_after_window():
-  h = Harness()
-  h.out.gearShifter = GearShifter.drive
-  h.run(1001)
-  h.out.gearShifter = GearShifter.park
   assert h.run(300) == []

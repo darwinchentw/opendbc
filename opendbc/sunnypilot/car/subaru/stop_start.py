@@ -1,26 +1,27 @@
 """
-Auto Stop/Start OFF at startup for the Subaru angle LKAS Gen2 platform (2022 Asia-Pacific / 2023+ Outback).
+Auto Stop/Start OFF for the Subaru angle LKAS Gen2 platform (2022 Asia-Pacific / 2023+ Outback).
 
-Ported from StarPilot's opt-in Stop/Start OFF request: once per drive, shortly after the car starts, send a
-short press of the dash Stop/Start OFF button by copying the car's own Dashlights (0x390) frame with the
+Based on StarPilot's Stop/Start OFF request, but triggered at the first full stop with the brake pressed (any gear)
+instead of only in P/N right after startup, so it also works when the driver starts the car and leaves at once.
+
+It sends a short press of the dash Stop/Start OFF button by copying the car's own Dashlights (0x390) frame with the
 STOP_START bit set. The car answers on Engine_Stop_Start (0x174): state 3 means Auto Stop/Start is OFF.
 
-The request only goes out while the car is stopped in P or N, openpilot is not engaged, no fault is active,
-and every source frame is fresh, sequential and checksum-valid. Panda safety checks the same conditions and
-that the frame is an exact copy of the car's newest Dashlights frame with only the counter, the button bit and
-the checksum changed.
+A press goes out only while the car is fully stopped, the brake is pressed, the gas is not, EyeSight is not faulted,
+and every source frame is fresh, sequential and checksum-valid. If the car does not report OFF, it tries again at a
+later stop (the car must move in between), at most 3 presses per drive. Panda safety checks the same conditions and
+that the frame is an exact copy of the car's newest Dashlights frame with only the counter, the button bit and the
+checksum changed.
 """
 from opendbc.car import structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.subaru.values import CAR, SubaruFlags
 from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP
 
-GearShifter = structs.CarState.GearShifter
-
 MSG_DASHLIGHTS = 0x390
 MSG_ENGINE_STOP_START = 0x174
 MSG_ES_DISTANCE = 0x221
-# All three are read on the alt bus (bus 1), where the request also goes. Gear comes from CarState (bus 0).
+# All three are read on the alt bus (bus 1), where the request also goes.
 SOURCE_BUS = 1
 SOURCES = (MSG_DASHLIGHTS, MSG_ENGINE_STOP_START, MSG_ES_DISTANCE)
 
@@ -28,10 +29,11 @@ STOP_START_CARS = (CAR.SUBARU_OUTBACK_2023,)
 
 # timings in control frames (100 Hz)
 START_DELAY_FRAMES = 100     # wait 1 s after the car interface starts
-WINDOW_FRAMES = 1000         # give up 10 s after start
 PULSE_FRAMES = 30            # a 0.3 s button press, like a real one
 SEND_GAP_FRAMES = 5          # at most one frame every 0.05 s
-MAX_SENDS = 6
+MAX_SENDS_PER_PRESS = 6
+RETRY_GAP_FRAMES = 300       # at least 3 s between presses, and the car must have moved in between
+MAX_PRESSES = 3
 FRESH_CYCLES = 30            # a source frame must be newer than 0.3 s
 
 STATE_OFF = 3
@@ -55,7 +57,7 @@ class StopStartSources:
     self.frames: dict[int, bytes] = {}
     self.seen_cycle: dict[int, int] = {}
     self.sequential: dict[int, bool] = {}
-    self.blocked = False
+    self.blocked = False  # never press again this drive
 
   def observe(self, can_packets) -> None:
     self.cycle += 1
@@ -68,7 +70,7 @@ class StopStartSources:
           self.blocked = True
           continue
 
-        # the driver or the car already did it, or EyeSight is faulted: never press the button
+        # the driver pressed the button, the car reports OFF, or EyeSight is faulted: never press this drive
         if ((address == MSG_DASHLIGHTS and dat[6] & 0x40) or
             (address == MSG_ENGINE_STOP_START and dat[4] >> 6 == STATE_OFF) or
             (address == MSG_ES_DISTANCE and dat[1] & 0x80)):
@@ -98,18 +100,24 @@ class StopStartController:
     self.enabled = bool(CP_SP.flags & SubaruFlagsSP.STOP_START_OFF) and stop_start_supported(CP)
     self.sources = StopStartSources() if self.enabled else None
     self.frame = 0
-    self.pulse_start_frame: int | None = None
+    self.presses = 0
+    self.press_start_frame: int | None = None
+    self.press_sends = 0
     self.last_send_frame: int | None = None
     self.last_template_counter: int | None = None
-    self.sends = 0
+    self.moved_since_press = True
     self.done = not self.enabled
 
   def observe(self, can_packets) -> None:
     if not self.done and self.sources is not None:
       self.sources.observe(can_packets)
 
-  def _finish(self) -> None:
-    self.done = True
+  def _end_press(self) -> None:
+    self.press_start_frame = None
+    self.press_sends = 0
+    self.moved_since_press = False
+    if self.presses >= MAX_PRESSES:
+      self.done = True
 
   def update(self, CC: structs.CarControl, CS) -> list[CanData]:
     if self.done:
@@ -120,33 +128,31 @@ class StopStartController:
 
     out = CS.out
     src = self.sources
-    if (frame > WINDOW_FRAMES or CC.enabled or CC.latActive or CC.longActive or src.blocked or
-        out.gasPressed or not out.standstill or out.steerFaultPermanent or out.steerFaultTemporary or out.accFaulted):
-      self._finish()
+    if src.blocked or src.engine_stop_start_state() == STATE_OFF:
+      self.done = True
       return []
 
-    if (not out.canValid or out.canTimeout or not src.fresh() or
-        out.gearShifter not in (GearShifter.park, GearShifter.neutral)):
-      # conditions dropped mid-press: stop for this drive
-      if self.pulse_start_frame is not None:
-        self._finish()
-      return []
+    if not out.standstill:
+      self.moved_since_press = True
 
-    state = src.engine_stop_start_state()
-    if state == STATE_OFF:
-      self._finish()
-      return []
-    if state not in (0, 1, 2):
-      return []
+    pressing = self.press_start_frame is not None
+    ready = (frame >= START_DELAY_FRAMES and out.standstill and out.brakePressed and not out.gasPressed and
+             not out.accFaulted and out.canValid and not out.canTimeout and src.fresh() and
+             src.engine_stop_start_state() in (0, 1, 2))
 
-    if frame < START_DELAY_FRAMES:
-      return []
+    if pressing:
+      # conditions dropped or the 0.3 s press is over: release the button
+      if not ready or frame - self.press_start_frame >= PULSE_FRAMES or self.press_sends >= MAX_SENDS_PER_PRESS:
+        self._end_press()
+        return []
+    else:
+      if not ready or not self.moved_since_press:
+        return []
+      if self.last_send_frame is not None and frame - self.last_send_frame < RETRY_GAP_FRAMES:
+        return []
+      self.press_start_frame = frame
+      self.presses += 1
 
-    if self.pulse_start_frame is None:
-      self.pulse_start_frame = frame
-    if frame - self.pulse_start_frame >= PULSE_FRAMES or self.sends >= MAX_SENDS:
-      self._finish()
-      return []
     if self.last_send_frame is not None and frame - self.last_send_frame < SEND_GAP_FRAMES:
       return []
 
@@ -162,5 +168,5 @@ class StopStartController:
 
     self.last_template_counter = counter
     self.last_send_frame = frame
-    self.sends += 1
+    self.press_sends += 1
     return [CanData(MSG_DASHLIGHTS, bytes(dat), SOURCE_BUS)]

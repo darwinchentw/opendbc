@@ -1,24 +1,26 @@
 #pragma once
 
-// Auto Stop/Start OFF at startup (angle LKAS Gen2 Outback only, sunnypilot safety param STOP_START_OFF).
-// Ported from StarPilot. openpilot may send a short press of the dash Stop/Start OFF button once per drive:
-// a copy of the car's newest Dashlights (0x390, bus 1) frame with the counter advanced by one, the STOP_START bit
-// set and the checksum fixed, and nothing else changed. Allowed only 1 to 10 s after the safety mode is set,
-// while the car is stopped in P or N, openpilot is not engaged, no gas is pressed, EyeSight is not faulted, the
-// car has not already turned Auto Stop/Start off, and every source frame is fresh, sequential and valid.
-// Any engagement, motion or gas ends the window for the rest of the drive.
+// Auto Stop/Start OFF (angle LKAS Gen2 Outback only, sunnypilot safety param STOP_START_OFF).
+// Based on StarPilot. openpilot may send a short press of the dash Stop/Start OFF button: a copy of the car's newest
+// Dashlights (0x390, bus 1) frame with the counter advanced by one, the STOP_START bit set and the checksum fixed,
+// and nothing else changed.
+// Allowed only while the car is fully stopped with the brake pressed (any gear), no gas, EyeSight not faulted, the car
+// has not already turned Auto Stop/Start off, and every source frame is fresh, sequential and valid.
+// A press is at most 6 frames within 0.3 s. At most 3 presses per drive, at least 3 s apart, and the car must have
+// moved between presses. Once the driver presses the button, the car reports OFF, or a source is invalid, no more
+// presses this drive.
 
 #define MSG_SUBARU_Dashlights          0x390U
-#define MSG_SUBARU_Transmission        0x48U
 #define MSG_SUBARU_Engine_Stop_Start   0x174U
 
-#define SUBARU_STOP_START_SOURCES 4
-#define SUBARU_STOP_START_FRESH_US   300000U
-#define SUBARU_STOP_START_START_US  1000000U
-#define SUBARU_STOP_START_END_US   10000000U
-#define SUBARU_STOP_START_PULSE_US   300000U
-#define SUBARU_STOP_START_GAP_US      50000U
+#define SUBARU_STOP_START_SOURCES 3
+#define SUBARU_STOP_START_FRESH_US    300000U
+#define SUBARU_STOP_START_START_US   1000000U
+#define SUBARU_STOP_START_PULSE_US    300000U
+#define SUBARU_STOP_START_GAP_US       50000U
+#define SUBARU_STOP_START_RETRY_US   3000000U
 #define SUBARU_STOP_START_MAX_SENDS 6U
+#define SUBARU_STOP_START_MAX_PRESSES 3U
 
 static bool subaru_stop_start_enabled = false;
 static uint8_t subaru_stop_start_data[SUBARU_STOP_START_SOURCES][8];
@@ -26,25 +28,27 @@ static bool subaru_stop_start_seen[SUBARU_STOP_START_SOURCES];
 static bool subaru_stop_start_seq[SUBARU_STOP_START_SOURCES];
 static uint32_t subaru_stop_start_ts[SUBARU_STOP_START_SOURCES];
 static uint32_t subaru_stop_start_start = 0U;
-static uint32_t subaru_stop_start_first = 0U;
+static uint32_t subaru_stop_start_press_first = 0U;
 static uint32_t subaru_stop_start_last = 0U;
-static uint8_t subaru_stop_start_count = 0U;
+static uint8_t subaru_stop_start_press_sends = 0U;
+static uint8_t subaru_stop_start_presses = 0U;
 static uint8_t subaru_stop_start_template_counter = 0U;
+static bool subaru_stop_start_moved = true;
 static bool subaru_stop_start_done = true;
 
-// source index -> address and bus: Dashlights, Transmission (gear, bus 0 like carstate), Engine_Stop_Start, ES_Distance
-static const unsigned int SUBARU_STOP_START_ADDRS[SUBARU_STOP_START_SOURCES] = {MSG_SUBARU_Dashlights, MSG_SUBARU_Transmission,
-                                                                               MSG_SUBARU_Engine_Stop_Start, MSG_SUBARU_ES_Distance};
-static const unsigned int SUBARU_STOP_START_BUSES[SUBARU_STOP_START_SOURCES] = {SUBARU_ALT_BUS, SUBARU_MAIN_BUS,
-                                                                               SUBARU_ALT_BUS, SUBARU_ALT_BUS};
+// source index -> address, all on bus 1: Dashlights, Engine_Stop_Start, ES_Distance
+static const unsigned int SUBARU_STOP_START_ADDRS[SUBARU_STOP_START_SOURCES] = {MSG_SUBARU_Dashlights, MSG_SUBARU_Engine_Stop_Start,
+                                                                               MSG_SUBARU_ES_Distance};
 
 static void subaru_stop_start_init(bool enabled) {
   subaru_stop_start_enabled = enabled;
   subaru_stop_start_start = microsecond_timer_get();
-  subaru_stop_start_first = 0U;
+  subaru_stop_start_press_first = 0U;
   subaru_stop_start_last = 0U;
-  subaru_stop_start_count = 0U;
+  subaru_stop_start_press_sends = 0U;
+  subaru_stop_start_presses = 0U;
   subaru_stop_start_template_counter = 0U;
+  subaru_stop_start_moved = true;
   subaru_stop_start_done = !enabled;
   for (int i = 0; i < SUBARU_STOP_START_SOURCES; i++) {
     subaru_stop_start_seen[i] = false;
@@ -65,13 +69,13 @@ static uint8_t subaru_stop_start_checksum(unsigned int addr, const uint8_t *data
 }
 
 static void subaru_stop_start_rx(const CANPacket_t *msg) {
-  if (!subaru_stop_start_done && (controls_allowed || controls_allowed_lateral || vehicle_moving || gas_pressed)) {
-    subaru_stop_start_done = true;
+  if (vehicle_moving) {
+    subaru_stop_start_moved = true;
   }
 
   if (!subaru_stop_start_done) {
     for (int i = 0; i < SUBARU_STOP_START_SOURCES; i++) {
-      if ((msg->addr == SUBARU_STOP_START_ADDRS[i]) && (msg->bus == SUBARU_STOP_START_BUSES[i])) {
+      if ((msg->addr == SUBARU_STOP_START_ADDRS[i]) && (msg->bus == SUBARU_ALT_BUS)) {
         if ((GET_LEN(msg) != 8U) || (msg->data[0] != subaru_stop_start_checksum(msg->addr, msg->data))) {
           subaru_stop_start_done = true;
         } else {
@@ -92,14 +96,14 @@ static void subaru_stop_start_rx(const CANPacket_t *msg) {
               }
             }
           }
-          // button already pressed, EyeSight faulted, or Auto Stop/Start already OFF
+          // driver pressed the button, Auto Stop/Start already OFF, or EyeSight faulted
           if ((i == 0) && ((msg->data[6] & 0x40U) != 0U)) {
             subaru_stop_start_done = true;
           }
-          if ((i == 3) && GET_BIT(msg, 15U)) {
+          if ((i == 1) && ((msg->data[4] >> 6U) == 3U)) {
             subaru_stop_start_done = true;
           }
-          if ((i == 2) && ((msg->data[4] >> 6U) == 3U)) {
+          if ((i == 2) && GET_BIT(msg, 15U)) {
             subaru_stop_start_done = true;
           }
         }
@@ -110,31 +114,35 @@ static void subaru_stop_start_rx(const CANPacket_t *msg) {
 
 static bool subaru_stop_start_tx(const CANPacket_t *msg) {
   const uint32_t now = microsecond_timer_get();
-  const uint32_t since_start = safety_get_ts_elapsed(now, subaru_stop_start_start);
 
   bool allowed = subaru_stop_start_enabled && !subaru_stop_start_done &&
     (msg->addr == MSG_SUBARU_Dashlights) && (msg->bus == SUBARU_ALT_BUS) && (GET_LEN(msg) == 8U) &&
     !relay_malfunction && !safety_rx_checks_invalid &&
-    !controls_allowed && !controls_allowed_lateral && !vehicle_moving && !gas_pressed &&
-    (since_start >= SUBARU_STOP_START_START_US) && (since_start <= SUBARU_STOP_START_END_US) &&
-    (subaru_stop_start_count < SUBARU_STOP_START_MAX_SENDS);
+    !vehicle_moving && brake_pressed && !gas_pressed &&
+    (safety_get_ts_elapsed(now, subaru_stop_start_start) >= SUBARU_STOP_START_START_US);
 
   for (int i = 0; i < SUBARU_STOP_START_SOURCES; i++) {
     allowed = allowed && subaru_stop_start_seen[i] && subaru_stop_start_seq[i] &&
       (safety_get_ts_elapsed(now, subaru_stop_start_ts[i]) <= SUBARU_STOP_START_FRESH_US);
   }
 
-  // ES_Distance Cruise_Fault clear
-  allowed = allowed && ((subaru_stop_start_data[3][1] & 0x80U) == 0U);
-  // Transmission Gear: P (4) or N (2)
-  allowed = allowed && ((subaru_stop_start_data[1][3] == 4U) || (subaru_stop_start_data[1][3] == 2U));
-  // Engine_Stop_Start state 0, 1 or 2 (3 is OFF)
-  allowed = allowed && ((subaru_stop_start_data[2][4] >> 6U) != 3U);
+  // Engine_Stop_Start state 0, 1 or 2 (3 is OFF); ES_Distance Cruise_Fault clear
+  allowed = allowed && ((subaru_stop_start_data[1][4] >> 6U) != 3U);
+  allowed = allowed && ((subaru_stop_start_data[2][1] & 0x80U) == 0U);
 
-  if (subaru_stop_start_count > 0U) {
+  // a press in progress: a new car frame each time, 50 ms apart, within 0.3 s, at most 6 frames
+  const bool in_press = (subaru_stop_start_press_sends > 0U) &&
+    (safety_get_ts_elapsed(now, subaru_stop_start_press_first) < SUBARU_STOP_START_PULSE_US);
+  if (in_press) {
+    allowed = allowed && (subaru_stop_start_press_sends < SUBARU_STOP_START_MAX_SENDS);
     allowed = allowed && ((subaru_stop_start_data[0][1] & 0xFU) != subaru_stop_start_template_counter);
-    allowed = allowed && (safety_get_ts_elapsed(now, subaru_stop_start_first) < SUBARU_STOP_START_PULSE_US);
     allowed = allowed && (safety_get_ts_elapsed(now, subaru_stop_start_last) >= SUBARU_STOP_START_GAP_US);
+  } else {
+    // a new press: at most 3 per drive, 3 s apart, and the car moved since the last one
+    allowed = allowed && (subaru_stop_start_presses < SUBARU_STOP_START_MAX_PRESSES) && subaru_stop_start_moved;
+    if (subaru_stop_start_presses > 0U) {
+      allowed = allowed && (safety_get_ts_elapsed(now, subaru_stop_start_press_first) >= SUBARU_STOP_START_RETRY_US);
+    }
   }
 
   // exact copy of the newest Dashlights frame: counter + 1, STOP_START bit set, checksum fixed
@@ -150,12 +158,15 @@ static bool subaru_stop_start_tx(const CANPacket_t *msg) {
   }
 
   if (allowed) {
-    if (subaru_stop_start_count == 0U) {
-      subaru_stop_start_first = now;
+    if (!in_press) {
+      subaru_stop_start_press_first = now;
+      subaru_stop_start_press_sends = 0U;
+      subaru_stop_start_presses++;
+      subaru_stop_start_moved = false;
     }
     subaru_stop_start_template_counter = subaru_stop_start_data[0][1] & 0xFU;
     subaru_stop_start_last = now;
-    subaru_stop_start_count++;
+    subaru_stop_start_press_sends++;
   }
   return allowed;
 }
