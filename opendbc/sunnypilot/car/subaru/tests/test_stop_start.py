@@ -58,11 +58,9 @@ class Harness:
       self.step()
     return self.sent[start:]
 
-  def drive(self, n=50):
-    self.out.standstill = False
+  def release(self, n=50):
     self.out.brakePressed = False
     self.run(n)
-    self.out.standstill = True
     self.out.brakePressed = True
 
 
@@ -78,7 +76,7 @@ def test_disabled_without_toggle():
   assert h.ctrl.sources is None
 
 
-def test_press_at_stop_in_drive():
+def test_press_when_braking():
   h = Harness()
   sent = h.run(200)
   assert 5 <= len(sent) <= 6
@@ -104,27 +102,22 @@ def test_waits_one_second():
   assert len(h.run(2)) == 1
 
 
-def test_needs_full_stop_and_brake():
+def test_needs_brake_not_gas():
   h = Harness()
   h.out.brakePressed = False
-  assert h.run(300) == []
-  h = Harness()
-  h.out.standstill = False  # braking while rolling
   assert h.run(300) == []
   h = Harness()
   h.out.gasPressed = True
   assert h.run(300) == []
 
 
-def test_first_stop_later_in_drive():
+def test_first_brake_later_in_drive_while_moving():
   h = Harness()
   h.out.standstill = False
   h.out.brakePressed = False
-  assert h.run(6000) == []  # driving for a minute
+  assert h.run(6000) == []    # driving for a minute without braking
   h.out.brakePressed = True
-  assert h.run(100) == []   # braking, still rolling
-  h.out.standstill = True
-  assert len(h.run(50)) > 0  # full stop with brake
+  assert len(h.run(50)) > 0   # braking, still rolling
 
 
 def test_engaged_does_not_matter():
@@ -142,20 +135,21 @@ def test_stops_when_car_reports_off():
   h.run(5)
   assert h.ctrl.done
   h.state = 1
-  h.drive()
+  h.release()
   assert h.run(500) == []
 
 
-def test_retries_only_at_a_new_stop_max_three():
+def test_retries_only_at_a_new_brake_press_max_three():
   h = Harness()
-  assert len(h.run(150)) > 0           # press 1
-  assert h.run(1000) == []             # same stop, no retry
-  h.drive()
-  assert len(h.run(100)) > 0           # press 2 (moved, > 3 s)
-  h.drive(10)
-  assert h.run(100) == []              # moved, but < 3 s since press 2
+  h.out.standstill = False
+  assert len(h.run(150)) > 0           # press 1, braking while moving
+  assert h.run(1000) == []             # same long brake press, no retry
+  h.release()
+  assert len(h.run(100)) > 0           # press 2 (released and pressed again, > 3 s)
+  h.release(10)
+  assert h.run(100) == []              # released, but < 3 s since press 2
   assert len(h.run(200)) > 0           # press 3 once 3 s passed
-  h.drive()
+  h.release()
   assert h.run(500) == []              # never a 4th
   assert h.ctrl.done
 

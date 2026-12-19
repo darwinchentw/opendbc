@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Panda safety for the Subaru angle Gen2 Auto Stop/Start OFF button press (full stop + brake, any gear)."""
+"""Panda safety for the Subaru angle Gen2 Auto Stop/Start OFF button press (brake pressed, any gear, moving or stopped)."""
 import unittest
 
 from opendbc.car.structs import CarParams
@@ -123,7 +123,7 @@ class TestSubaruStopStartSafety(unittest.TestCase):
         sent += 1
     return sent
 
-  def test_press_allowed_when_stopped_with_brake(self):
+  def test_press_allowed_with_brake(self):
     dash = self._run_until(1_100_000)
     self.assertTrue(self._tx(press_of(dash)))
 
@@ -156,12 +156,16 @@ class TestSubaruStopStartSafety(unittest.TestCase):
     self._brake(True)
     self.assertTrue(self._tx(press_of(dash)))
 
-  def test_not_while_moving(self):
+  def test_braking_while_moving_ok(self):
     self._speed(True)
     dash = self._run_until(1_100_000)
-    self.assertFalse(self._tx(press_of(dash)))
-    self._speed(False)
     self.assertTrue(self._tx(press_of(dash)))
+
+  def test_moving_without_brake_not_ok(self):
+    self._speed(True)
+    self._brake(False)
+    dash = self._run_until(1_100_000)
+    self.assertFalse(self._tx(press_of(dash)))
 
   def test_not_with_gas(self):
     self._gas(True)
@@ -248,30 +252,30 @@ class TestSubaruStopStartSafety(unittest.TestCase):
     self.assertGreaterEqual(sent, 5)
     self.assertLessEqual(sent, 6)
 
-  def test_retry_needs_move_and_gap_and_limit(self):
+  def test_retry_needs_release_and_gap_and_limit(self):
     self._run_until(1_100_000)
     self.assertGreater(self._press(), 0)
-    # same stop, long after: no
+    # same brake press, long after (e.g. a long brake on the highway): no
+    self._speed(True)
     self._run_until(self.now + 5_000_000)
     self.assertEqual(0, self._press())
-    # moved and stopped again, more than 3 s later: yes (second press)
-    self._speed(True)
-    self._speed(False)
+    # released and pressed again, more than 3 s later: yes (second press)
+    self._brake(False)
+    self._brake(True)
     self.assertGreater(self._press(), 0)
-    # moved, but only ~1 s since the second press started: no
-    self._speed(True)
-    self._speed(False)
+    # released and pressed again, but only ~1 s since the second press started: no
+    self._brake(False)
+    self._brake(True)
     self._run_until(self.now + 500_000)
     self.assertEqual(0, self._press())
     # after 3 s: third press
     self._run_until(self.now + 3_000_000)
     self.assertGreater(self._press(), 0)
     # fourth: never
-    self._speed(True)
-    self._speed(False)
+    self._brake(False)
+    self._brake(True)
     self._run_until(self.now + 5_000_000)
     self.assertEqual(0, self._press())
-
 
 if __name__ == "__main__":
   unittest.main()

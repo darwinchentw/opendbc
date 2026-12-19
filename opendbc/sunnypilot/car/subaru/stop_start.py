@@ -1,15 +1,16 @@
 """
 Auto Stop/Start OFF for the Subaru angle LKAS Gen2 platform (2022 Asia-Pacific / 2023+ Outback).
 
-Based on StarPilot's Stop/Start OFF request, but triggered at the first full stop with the brake pressed (any gear)
-instead of only in P/N right after startup, so it also works when the driver starts the car and leaves at once.
+Based on StarPilot's Stop/Start OFF request, but triggered the first time the brake is pressed (any gear, moving or
+stopped) instead of only in P/N right after startup, so it also works when the driver starts the car and leaves at once,
+and turns Auto Stop/Start off before the first stop.
 
 It sends a short press of the dash Stop/Start OFF button by copying the car's own Dashlights (0x390) frame with the
 STOP_START bit set. The car answers on Engine_Stop_Start (0x174): state 3 means Auto Stop/Start is OFF.
 
-A press goes out only while the car is fully stopped, the brake is pressed, the gas is not, EyeSight is not faulted,
-and every source frame is fresh, sequential and checksum-valid. If the car does not report OFF, it tries again at a
-later stop (the car must move in between), at most 3 presses per drive. Panda safety checks the same conditions and
+A press goes out only while the brake is pressed, the gas is not, EyeSight is not faulted, and every source frame is
+fresh, sequential and checksum-valid. If the car does not report OFF, it tries again at a later brake press (the brake
+must be released in between), at most 3 presses per drive. Panda safety checks the same conditions and
 that the frame is an exact copy of the car's newest Dashlights frame with only the counter, the button bit and the
 checksum changed.
 """
@@ -32,7 +33,7 @@ START_DELAY_FRAMES = 100     # wait 1 s after the car interface starts
 PULSE_FRAMES = 30            # a 0.3 s button press, like a real one
 SEND_GAP_FRAMES = 5          # at most one frame every 0.05 s
 MAX_SENDS_PER_PRESS = 6
-RETRY_GAP_FRAMES = 300       # at least 3 s between presses, and the car must have moved in between
+RETRY_GAP_FRAMES = 300       # at least 3 s between presses, and the brake must be released in between
 MAX_PRESSES = 3
 FRESH_CYCLES = 30            # a source frame must be newer than 0.3 s
 
@@ -105,7 +106,7 @@ class StopStartController:
     self.press_sends = 0
     self.last_send_frame: int | None = None
     self.last_template_counter: int | None = None
-    self.moved_since_press = True
+    self.released_since_press = True
     self.done = not self.enabled
 
   def observe(self, can_packets) -> None:
@@ -115,7 +116,7 @@ class StopStartController:
   def _end_press(self) -> None:
     self.press_start_frame = None
     self.press_sends = 0
-    self.moved_since_press = False
+    self.released_since_press = False
     if self.presses >= MAX_PRESSES:
       self.done = True
 
@@ -132,11 +133,11 @@ class StopStartController:
       self.done = True
       return []
 
-    if not out.standstill:
-      self.moved_since_press = True
+    if not out.brakePressed:
+      self.released_since_press = True
 
     pressing = self.press_start_frame is not None
-    ready = (frame >= START_DELAY_FRAMES and out.standstill and out.brakePressed and not out.gasPressed and
+    ready = (frame >= START_DELAY_FRAMES and out.brakePressed and not out.gasPressed and
              not out.accFaulted and out.canValid and not out.canTimeout and src.fresh() and
              src.engine_stop_start_state() in (0, 1, 2))
 
@@ -146,7 +147,7 @@ class StopStartController:
         self._end_press()
         return []
     else:
-      if not ready or not self.moved_since_press:
+      if not ready or not self.released_since_press:
         return []
       if self.last_send_frame is not None and frame - self.last_send_frame < RETRY_GAP_FRAMES:
         return []
