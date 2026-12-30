@@ -240,6 +240,8 @@ typedef struct {
   compute_checksum_t compute_checksum;
   get_counter_t get_counter;
   get_quality_flag_valid_t get_quality_flag_valid;
+  // optional: sees rx messages that are not in rx_checks (no counter/checksum/frequency checks are done for them)
+  rx_hook optional_rx;
 } safety_hooks;
 
 bool safety_rx_hook(const CANPacket_t *msg);
@@ -281,6 +283,24 @@ typedef struct {
   int steer_power_last;
   struct sample_t meas;          // last 6 steer curvatures
 } CurvatureSteeringState;
+
+// Subaru Auto Stop/Start OFF, see modes/subaru_stop_start.h. Ordered by size to leave no padding
+#define SUBARU_STOP_START_SOURCES 3
+typedef struct {
+  uint32_t ts[SUBARU_STOP_START_SOURCES];
+  uint32_t start_ts;
+  uint32_t press_first_ts;
+  uint32_t last_ts;
+  uint8_t data[SUBARU_STOP_START_SOURCES][8];
+  bool seen[SUBARU_STOP_START_SOURCES];
+  bool seq[SUBARU_STOP_START_SOURCES];
+  uint8_t press_sends;
+  uint8_t presses;
+  uint8_t template_counter;
+  bool enabled;
+  bool moved;
+  bool done;
+} SubaruStopStartState;
 
 typedef struct {
   // This can be set by the safety hooks
@@ -354,6 +374,7 @@ typedef struct {
   bool volkswagen_brake_pressure_detected;
 
   // sunnypilot
+  SubaruStopStartState subaru_stop_start;
   int gas_interceptor_prev;
 
   // MADS, see sunnypilot/mads.h
@@ -398,6 +419,7 @@ typedef struct {
   bool nissan_alt_eps;
 
   bool subaru_gen2;
+  bool subaru_lkas_angle;
   bool subaru_pg_reversed_driver_torque;
 
   bool tesla_longitudinal;
